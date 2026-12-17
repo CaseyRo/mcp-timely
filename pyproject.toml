@@ -7,12 +7,11 @@ license = "MIT"
 requires-python = ">=3.12"
 authors = [{ name = "Casey Romkes" }]
 dependencies = [
-    "fastmcp>=4.0.10,<5.0.0",
+    "fastmcp>=4.2.10,<5.0.0",
     "httpx>=0.28.1",
     "pydantic>=2.12",
     "pydantic-settings>=2.14.2",
     # Security floors (transitive deps of fastmcp; pinned to address CVEs)
-    "authlib>=1.7.0",            # GHSA: CSRF in token cache handling
     "python-multipart>=0.0.32",  # GHSA: DoS via unbounded multipart headers
 ]
 

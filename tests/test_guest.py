@@ -159,6 +159,7 @@ async def test_each_key_gets_its_own_scope():
     "bad,match",
     [
         ({"mcp_guest_api_key": "owner-key"}, "must differ"),
+        ({"mcp_guest_api_key": "owner-key "}, "must differ"),  # HTTP drops the space
         ({"guest_org": " "}, "GUEST_ORG"),
         ({"guest_project_id": 0}, "GUEST_PROJECT_ID"),
     ],

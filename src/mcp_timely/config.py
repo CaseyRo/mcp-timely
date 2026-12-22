@@ -51,7 +51,8 @@ class Settings(BaseSettings):
         guest_key = self.mcp_guest_api_key.get_secret_value()
         if not guest_key:
             return self
-        if guest_key == self.mcp_api_key.get_secret_value():
+        # Stripped: HTTP drops the space around a header value, so "key " arrives as "key".
+        if guest_key.strip() == self.mcp_api_key.get_secret_value().strip():
             raise ValueError("MCP_GUEST_API_KEY must differ from MCP_API_KEY.")
         if not self.guest_org.strip() or self.guest_project_id <= 0:
             raise ValueError("MCP_GUEST_API_KEY needs GUEST_ORG and GUEST_PROJECT_ID.")

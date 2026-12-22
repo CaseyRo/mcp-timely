@@ -74,6 +74,9 @@ Settings come from environment variables (see `.env.example`).
 | `HOST` | `127.0.0.1` | Bind address for `http`. |
 | `PORT` | `8000` | Listen port for `http`. |
 | `MCP_API_KEY` | empty | Bearer token for the MCP endpoint. Required when `TRANSPORT=http`. |
+| `MCP_GUEST_API_KEY` | empty | Optional second bearer token, limited to one project (see [Guest key](#guest-key)). |
+| `GUEST_ORG` | empty | Name of the guest organisation; the scope of its token. Required with a guest key. |
+| `GUEST_PROJECT_ID` | empty | The one Timely project id the guest key reaches. Required with a guest key. |
 | `APP_VERSION` | unset | Version string reported by `/health`; set by the release image build. |
 
 ## Authentication
@@ -90,6 +93,21 @@ There are two separate credentials:
 - **Clients (HTTP only):** with `TRANSPORT=http`, every request needs
   `Authorization: Bearer <MCP_API_KEY>` (constant-time compare). The server
   refuses to start over HTTP without a key.
+
+### Guest key
+
+`MCP_GUEST_API_KEY` lets another organisation use the same HTTP server for one
+Timely project. With that key:
+
+- only `time_spent`, `work_log`, `create_entry` and `update_entry` exist;
+- answers and totals cover only your entries on `GUEST_PROJECT_ID`, without
+  rates, costs or budgets;
+- new entries go to that project (`project` can be left out), and entries cannot
+  be moved out of it or have their billable flag set;
+- other projects and their entries get the same answer as ones that do not exist.
+
+The server refuses to start when both keys are equal, or when `GUEST_ORG` or
+`GUEST_PROJECT_ID` is missing. Without a guest key nothing changes.
 
 ## HTTP deployment
 

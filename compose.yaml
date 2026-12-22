@@ -14,6 +14,11 @@ services:
       - TRANSPORT=http
       - HOST=0.0.0.0
       - MCP_API_KEY=${MCP_API_KEY:-}
+      # Optional second key, limited to one Timely project. With the key set, the server
+      # refuses to start unless both GUEST_ variables are set too.
+      - MCP_GUEST_API_KEY=${MCP_GUEST_API_KEY:-}
+      - GUEST_ORG=${GUEST_ORG:-}
+      - GUEST_PROJECT_ID=${GUEST_PROJECT_ID:-}
       - TIMELY_CLIENT_ID=${TIMELY_CLIENT_ID:-}
       - TIMELY_CLIENT_SECRET=${TIMELY_CLIENT_SECRET:-}
       # Rotating refresh tokens live here — the volume must persist.

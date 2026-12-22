@@ -17,11 +17,16 @@ from typing import Any
 import httpx
 from fastmcp.exceptions import ToolError
 
+from .auth import guest_project
 from .config import Settings
 from .config import settings as default_settings
 
 OOB_REDIRECT = "urn:ietf:wg:oauth:2.0:oob"
 REAUTH_HINT = "Run `mcp-timely auth` to (re-)authorize."
+
+
+class TimelyNotFound(ToolError):
+    """Timely has no such record, or will not show it (HTTP 403/404)."""
 
 
 class TimelySession:
@@ -132,7 +137,11 @@ class TimelySession:
                 "try again later."
             )
         if resp.status_code >= 400:
-            raise ToolError(
+            error = TimelyNotFound if resp.status_code in (403, 404) else ToolError
+            if guest_project() is not None:
+                # Timely's own text can name other projects, clients or budgets.
+                raise error(f"Timely refused the request: HTTP {resp.status_code}")
+            raise error(
                 f"Timely API error on {method} {path}: HTTP {resp.status_code}"
                 + _error_detail(resp)
             )

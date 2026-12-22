@@ -51,6 +51,8 @@ All tools return pydantic envelopes with a human-readable `summary` and raise `T
 
 **Config** (`config.py`): pydantic-settings from env. `TRANSPORT=http` refuses to start without `MCP_API_KEY` (bearer auth, `auth.py`, timing-safe compare).
 
+**Guest key** (`auth.py`): the optional `MCP_GUEST_API_KEY` is limited to `GUEST_PROJECT_ID`; its token's scope is `GUEST_ORG`, the owner's token has none. `AuthMiddleware` closes every tool, resource and prompt to it unless tagged `guest`. Before tagging one: read entries through `_my_entries`, fetch one through `_editable_entry`, resolve projects through `_resolve_project` (all three limit a guest), and return no money and no other project's or client's name, error texts included. `tests/test_guest.py` checks this over HTTP with a fake Timely that ignores `project_id`.
+
 ## Deployment
 
 Production runs the published GHCR image via `compose.yaml` (container port 8000, host port 8011) with the token file on the `timely-data` volume and `MCP_API_KEY`, `TIMELY_CLIENT_ID`, `TIMELY_CLIENT_SECRET` injected by the deploy tool. It sits behind an authenticating tunnel. Host names, stack names and secret locations are kept out of this public repo. Planning lives in an external OpenSpec store (`openspec/config.yaml` references it).

@@ -3,6 +3,7 @@
 Three reads, each ≤2 upstream calls: ``projects_overview``, ``time_spent``,
 ``work_log``. Four guarded writes: ``create_entry``, ``update_entry``,
 ``delete_entry``, ``mark_billed``. Everything is scoped to the authorized user by design.
+With the guest key (auth.py) only the tools tagged ``guest`` exist, and they see one project.
 """
 
 from __future__ import annotations
@@ -16,14 +17,20 @@ from typing import Any, Literal
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import AuthMiddleware
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .auth import BearerTokenVerifier
+from .auth import (
+    GUEST_TAG,
+    BearerTokenVerifier,
+    guest_project,
+    guest_sees_only_tagged,
+)
 from .config import settings
-from .session import TimelySession
+from .session import TimelyNotFound, TimelySession
 from .usage import UsageMiddleware
 
 try:
@@ -38,10 +45,15 @@ session = TimelySession()
 
 _auth = None
 if settings.mcp_api_key.get_secret_value():
-    _auth = BearerTokenVerifier(settings.mcp_api_key.get_secret_value())
+    _auth = BearerTokenVerifier(
+        settings.mcp_api_key.get_secret_value(),
+        guest_key=settings.mcp_guest_api_key.get_secret_value(),
+        guest_org=settings.guest_org.strip(),
+    )
 
 mcp = FastMCP("mcp-timely", auth=_auth)
 mcp.add_middleware(UsageMiddleware("timely"))
+mcp.add_middleware(AuthMiddleware(auth=guest_sees_only_tagged))
 
 
 # -- envelopes ----------------------------------------------------------------
@@ -177,8 +189,7 @@ def _money(value: Any) -> str | None:
 
 
 def _fmt_hours(total_hours: float) -> str:
-    whole = int(total_hours)
-    minutes = int(round((total_hours - whole) * 60))
+    whole, minutes = divmod(round(total_hours * 60), 60)
     return f"{whole:02d}:{minutes:02d}"
 
 
@@ -191,6 +202,34 @@ def _slice(entry: dict[str, Any]) -> GroupSlice:
         billable_hours=_hours(entry.get("billable_duration")),
         non_billable_hours=_hours(entry.get("non_billable_duration")),
     )
+
+
+def _group_entries(
+    entries: list[dict[str, Any]], group_by: str, names: dict[int, str]
+) -> list[GroupSlice]:
+    """Roll entries up here instead of in Timely, whose reports span every project."""
+    split: dict[str, list[float]] = {}
+    for raw in entries:
+        e = _snapshot(raw, names)
+        client = ((raw.get("project") or {}).get("client") or {}).get("name")
+        keys = {
+            "project": [e.project or "?"],
+            "client": [client or "?"],
+            "label": e.labels or ["No label"],
+            "day": [e.day],
+        }[group_by]
+        for key in keys:
+            split.setdefault(key, [0.0, 0.0])[0 if e.billable else 1] += e.hours
+    return [
+        GroupSlice(
+            name=name,
+            hours=yes + no,
+            hours_formatted=_fmt_hours(yes + no),
+            billable_hours=yes,
+            non_billable_hours=no,
+        )
+        for name, (yes, no) in split.items()
+    ]
 
 
 # -- write-path resolution ----------------------------------------------------
@@ -226,8 +265,17 @@ def _check_note(note: str) -> str:
     return note
 
 
+def _check_billable(billable: bool | None) -> None:
+    if billable is not None and guest_project() is not None:
+        raise ToolError("billable cannot be set with this key; leave it out.")
+
+
 def _timer_running(e: dict[str, Any]) -> bool:
     return str(e.get("timer_state") or "") in {"start", "started", "running"}
+
+
+def _project_id(e: dict[str, Any]) -> int | None:
+    return (e.get("project") or {}).get("id") or e.get("project_id")
 
 
 def _snapshot(e: dict[str, Any], names: dict[int, str]) -> EntrySnapshot:
@@ -238,7 +286,7 @@ def _snapshot(e: dict[str, Any], names: dict[int, str]) -> EntrySnapshot:
         hours_formatted=_formatted(e.get("duration")),
         note=(e.get("note") or None),
         project=(e.get("project") or {}).get("name"),
-        project_id=(e.get("project") or {}).get("id") or e.get("project_id"),
+        project_id=_project_id(e),
         labels=[names.get(int(i), str(i)) for i in (e.get("label_ids") or [])],
         billable=bool(e.get("billable", False)),
         billed=bool(e.get("billed", False)),
@@ -254,6 +302,33 @@ async def _label_names(acc: int, events: list[dict[str, Any]]) -> dict[int, str]
     return {int(lb["id"]): str(lb.get("name") or "") for lb in _flatten_labels(labels)}
 
 
+async def _my_entries(acc: int, me: int, since: str, upto: str) -> list[dict[str, Any]]:
+    """My entries in a date range; for a guest only those of its own project."""
+    guest = guest_project()
+    if guest is None:
+        # ponytail: no pagination — 250 entries covers weeks; page when a range overflows
+        params = {"since": since, "upto": upto, "per_page": 250}
+        return (
+            await session.get(f"/1.1/{acc}/users/{me}/events", params=params)
+        ).json()
+    # ponytail: no pagination; 5000 is Timely's max, one project is far below it
+    params = {
+        "since": since,
+        "upto": upto,
+        "project_id": guest,
+        "user_id": me,
+        "per_page": 5000,
+    }
+    raw = (await session.get(f"/1.1/{acc}/hours", params=params)).json()
+    # Filtered again here: Timely ignores parameters it does not know.
+    return [
+        e
+        for e in raw
+        if _project_id(e) == guest
+        and int((e.get("user") or {}).get("id") or e.get("user_id") or -1) == me
+    ]
+
+
 async def _editable_entry(acc: int, me: int, entry_id: int) -> dict[str, Any]:
     """Fetch an entry and refuse anything a correction must not touch.
 
@@ -261,14 +336,23 @@ async def _editable_entry(acc: int, me: int, entry_id: int) -> dict[str, Any]:
     user's entry is not ours to change; a running timer would overwrite the
     edit when it stops.
     """
-    e = (await session.get(f"/1.1/{acc}/hours/{entry_id}")).json()
+    guest = guest_project()
+    try:
+        e = (await session.get(f"/1.1/{acc}/hours/{entry_id}")).json()
+    except TimelyNotFound:
+        if guest is None:
+            raise
+        e = {}
+    if guest is not None and _project_id(e) != guest:
+        # One answer for "elsewhere" and "nowhere", before any other check can differ.
+        raise ToolError(f"No entry {entry_id} in the project of this key.")
     owner = (e.get("user") or {}).get("id") or e.get("user_id")
     if owner is None or int(owner) != me:
         raise ToolError(f"Entry {entry_id} belongs to another user; refusing.")
     if e.get("billed") or e.get("invoice_id"):
         raise ToolError(f"Entry {entry_id} is billed; refusing to change it.")
     if e.get("locked"):
-        why = f" ({e['locked_reason']})" if e.get("locked_reason") else ""
+        why = f" ({e['locked_reason']})" if e.get("locked_reason") and not guest else ""
         raise ToolError(f"Entry {entry_id} is locked{why}; refusing to change it.")
     if _timer_running(e):
         raise ToolError(
@@ -299,7 +383,24 @@ async def _resolve_label(acc: int, name: str) -> tuple[int, str]:
     )
 
 
-async def _resolve_project(acc: int, project: int | str) -> tuple[int, str | None]:
+async def _resolve_project(
+    acc: int, project: int | str | None
+) -> tuple[int, str | None]:
+    guest = guest_project()
+    if guest is not None:
+        if project is None or str(project).strip() == str(guest):
+            return guest, None
+        raw = (
+            await session.get(f"/1.1/{acc}/projects", params={"per_page": 500})
+        ).json()
+        own = next((str(p.get("name") or "") for p in raw if p.get("id") == guest), "")
+        if own and str(project).strip().casefold() == own.strip().casefold():
+            return guest, own
+        raise ToolError(
+            f"No project {project!r} for this key. Leave project out to use its own."
+        )
+    if project is None:
+        raise ToolError("project is required: a numeric id or an exact project name.")
     if isinstance(project, int) or str(project).strip().isdigit():
         return int(project), None  # trusted as-is; Timely rejects a bad id
     raw = (await session.get(f"/1.1/{acc}/projects", params={"per_page": 500})).json()
@@ -323,13 +424,7 @@ async def _resolve_project(acc: int, project: int | str) -> tuple[int, str | Non
 async def _entry_with_external_id(
     acc: int, me: int, day: str, external_id: str
 ) -> int | None:
-    raw = (
-        await session.get(
-            f"/1.1/{acc}/users/{me}/events",
-            params={"since": day, "upto": day, "per_page": 250},
-        )
-    ).json()
-    for entry in raw:
+    for entry in await _my_entries(acc, me, day, day):
         if str(entry.get("external_id") or "") == external_id:
             return int(entry["id"])
     return None
@@ -384,7 +479,7 @@ _POST_GROUP_KEYS = {"label": "labels", "day": "days"}
 
 
 @mcp.tool(
-    tags={"time-tracking"},
+    tags={"time-tracking", GUEST_TAG},
     annotations=ToolAnnotations(title="Time spent", **_READ_ONLY),
 )
 async def time_spent(
@@ -398,7 +493,14 @@ async def time_spent(
     the Timely account's timezone (a day's bucket equals the sum of that
     day's entries)."""
     acc = await session.account_id()
-    if group_by in ("project", "client"):
+    guest_total: list[GroupSlice] | None = None
+    if guest_project() is not None:
+        entries = await _my_entries(acc, await session.user_id(), since, until)
+        names = await _label_names(acc, entries) if group_by == "label" else {}
+        slices = _group_entries(entries, group_by, names)
+        # An entry with two labels sits in two groups, so labels cannot be summed.
+        guest_total = _group_entries(entries, "project", names)
+    elif group_by in ("project", "client"):
         raw = (
             await session.get(
                 f"/1.1/{acc}/reports", params={"since": since, "until": until}
@@ -425,9 +527,10 @@ async def time_spent(
         slices = [_slice(e) for e in (raw.get(key) or [])]
     slices = [s for s in slices if s.hours > 0]
     slices.sort(key=lambda s: s.hours, reverse=True)
-    total = sum(s.hours for s in slices)
-    billable = sum(s.billable_hours for s in slices)
-    non_billable = sum(s.non_billable_hours for s in slices)
+    whole = slices if guest_total is None else guest_total
+    total = sum(s.hours for s in whole)
+    billable = sum(s.billable_hours for s in whole)
+    non_billable = sum(s.non_billable_hours for s in whole)
     top = f", top: {slices[0].name} ({slices[0].hours:.1f}h)" if slices else ""
     summary = (
         f"{total:.1f}h between {since} and {until} "
@@ -447,7 +550,7 @@ async def time_spent(
 
 
 @mcp.tool(
-    tags={"time-tracking"},
+    tags={"time-tracking", GUEST_TAG},
     annotations=ToolAnnotations(title="Work log", **_READ_ONLY),
 )
 async def work_log(since: str, upto: str) -> WorkLogResult:
@@ -456,13 +559,7 @@ async def work_log(since: str, upto: str) -> WorkLogResult:
     material. Each entry's `id` is what update_entry and delete_entry take."""
     acc = await session.account_id()
     me = await session.user_id()
-    # ponytail: no pagination — 250 entries covers weeks; page when a range overflows
-    raw = (
-        await session.get(
-            f"/1.1/{acc}/users/{me}/events",
-            params={"since": since, "upto": upto, "per_page": 250},
-        )
-    ).json()
+    raw = await _my_entries(acc, me, since, upto)
     names = await _label_names(acc, raw)
     entries = [
         WorkLogEntry(**_snapshot(e, names).model_dump(exclude={"project_id"}))
@@ -477,7 +574,7 @@ async def work_log(since: str, upto: str) -> WorkLogResult:
 
 
 @mcp.tool(
-    tags={"time-tracking"},
+    tags={"time-tracking", GUEST_TAG},
     annotations=ToolAnnotations(
         title="Create time entry",
         read_only_hint=False,
@@ -487,10 +584,10 @@ async def work_log(since: str, upto: str) -> WorkLogResult:
     ),
 )
 async def create_entry(
-    project: int | str,
     day: str,
     minutes: int,
     note: str,
+    project: int | str | None = None,
     label: str | None = None,
     external_id: str | None = None,
     billable: bool | None = None,
@@ -498,6 +595,7 @@ async def create_entry(
     """[timely] Log time I already spent. Creates one entry for the authorized
     user against `project` (a numeric id, or an exact project name) on `day`
     (YYYY-MM-DD), lasting `minutes`, with a `note` saying what the time went on.
+    `project` is required, unless your key is limited to one project.
 
     Pass `external_id` to make the call safe to repeat: if an entry on that day
     already carries it, nothing is created and `created` comes back false.
@@ -510,6 +608,7 @@ async def create_entry(
     day = _check_day(day)
     _check_minutes(minutes)
     note = _check_note(note)
+    _check_billable(billable)
 
     acc = await session.account_id()
     me = await session.user_id()
@@ -579,7 +678,7 @@ async def create_entry(
 
 
 @mcp.tool(
-    tags={"time-tracking"},
+    tags={"time-tracking", GUEST_TAG},
     annotations=ToolAnnotations(
         title="Correct time entry",
         read_only_hint=False,
@@ -616,6 +715,7 @@ async def update_entry(
         note = _check_note(note)
     if all(v is None for v in (project, minutes, note, day, labels, billable)):
         raise ToolError("Nothing to change: pass at least one field to update.")
+    _check_billable(billable)
 
     acc = await session.account_id()
     me = await session.user_id()

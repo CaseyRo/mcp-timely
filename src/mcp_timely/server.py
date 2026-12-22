@@ -644,7 +644,6 @@ async def create_entry(
                 day=day,
                 hours=total_hours,
                 hours_formatted=formatted,
-                label=label_name,
                 note=note,
                 external_id=external_id,
             )

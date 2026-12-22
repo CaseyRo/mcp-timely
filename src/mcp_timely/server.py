@@ -302,6 +302,27 @@ async def _label_names(acc: int, events: list[dict[str, Any]]) -> dict[int, str]
     return {int(lb["id"]): str(lb.get("name") or "") for lb in _flatten_labels(labels)}
 
 
+async def _project_entries(
+    acc: int, me: int, project_id: int, since: str, upto: str
+) -> list[dict[str, Any]]:
+    # ponytail: no pagination; 5000 is Timely's max, one project is far below it
+    params = {
+        "since": since,
+        "upto": upto,
+        "project_id": project_id,
+        "user_id": me,
+        "per_page": 5000,
+    }
+    raw = (await session.get(f"/1.1/{acc}/hours", params=params)).json()
+    # Filtered again here: Timely ignores parameters it does not know.
+    return [
+        e
+        for e in raw
+        if int(_project_id(e) or -1) == project_id
+        and int((e.get("user") or {}).get("id") or e.get("user_id") or -1) == me
+    ]
+
+
 async def _my_entries(acc: int, me: int, since: str, upto: str) -> list[dict[str, Any]]:
     """My entries in a date range; for a guest only those of its own project."""
     guest = guest_project()
@@ -311,22 +332,7 @@ async def _my_entries(acc: int, me: int, since: str, upto: str) -> list[dict[str
         return (
             await session.get(f"/1.1/{acc}/users/{me}/events", params=params)
         ).json()
-    # ponytail: no pagination; 5000 is Timely's max, one project is far below it
-    params = {
-        "since": since,
-        "upto": upto,
-        "project_id": guest,
-        "user_id": me,
-        "per_page": 5000,
-    }
-    raw = (await session.get(f"/1.1/{acc}/hours", params=params)).json()
-    # Filtered again here: Timely ignores parameters it does not know.
-    return [
-        e
-        for e in raw
-        if _project_id(e) == guest
-        and int((e.get("user") or {}).get("id") or e.get("user_id") or -1) == me
-    ]
+    return await _project_entries(acc, me, guest, since, upto)
 
 
 async def _editable_entry(acc: int, me: int, entry_id: int) -> dict[str, Any]:
@@ -815,26 +821,10 @@ async def mark_billed(
     acc = await session.account_id()
     me = await session.user_id()
     project_id, project_name = await _resolve_project(acc, project)
-    # ponytail: no pagination; per_page 5000 is Timely's max, one invoice is far below it
-    raw = (
-        await session.get(
-            f"/1.1/{acc}/hours",
-            params={
-                "since": since,
-                "upto": upto,
-                "project_id": project_id,
-                "user_id": me,
-                "per_page": 5000,
-            },
-        )
-    ).json()
     todo = [
         e
-        for e in raw
-        if int((e.get("user") or {}).get("id") or e.get("user_id") or -1) == me
-        and int((e.get("project") or {}).get("id") or e.get("project_id") or -1)
-        == project_id
-        and e.get("billable")
+        for e in await _project_entries(acc, me, project_id, since, upto)
+        if e.get("billable")
         and not e.get("billed")
         and not e.get("invoice_id")
         and not _timer_running(e)

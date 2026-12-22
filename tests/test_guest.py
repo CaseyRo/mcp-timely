@@ -173,7 +173,7 @@ def test_half_configured_guest_refuses_to_start(bad, match):
     Settings(**good)
     with pytest.raises(ValidationError, match=match) as exc:
         Settings(**{**good, **bad})
-    assert "-key" not in str(exc.value)  # the start-up error lands in the logs
+    assert "input_value" not in str(exc.value)  # the start-up error lands in the logs
 
 
 def test_empty_guest_variables_mean_no_guest(monkeypatch):

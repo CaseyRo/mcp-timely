@@ -29,6 +29,10 @@ class TimelyNotFound(ToolError):
     """Timely has no such record, or will not show it (HTTP 403/404)."""
 
 
+class LabelsNotAllowed(ToolError):
+    """The project takes no such label (HTTP 422); Timely saved nothing."""
+
+
 class TimelySession:
     """Authenticated Timely API access with rotating-refresh-token persistence."""
 
@@ -137,13 +141,15 @@ class TimelySession:
                 "try again later."
             )
         if resp.status_code >= 400:
+            detail = _error_detail(resp)
             error = TimelyNotFound if resp.status_code in (403, 404) else ToolError
+            if resp.status_code == 422 and '"label_ids": ["are not allowed"]' in detail:
+                error = LabelsNotAllowed
             if guest_project() is not None:
                 # Timely's own text can name other projects, clients or budgets.
                 raise error(f"Timely refused the request: HTTP {resp.status_code}")
             raise error(
-                f"Timely API error on {method} {path}: HTTP {resp.status_code}"
-                + _error_detail(resp)
+                f"Timely API error on {method} {path}: HTTP {resp.status_code}" + detail
             )
         return resp
 

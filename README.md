@@ -20,9 +20,10 @@ correct entries that were logged wrong, and mark invoiced hours billed.
 
 Everything is scoped to the authorized user; there are no user or team
 parameters. `update_entry` and `delete_entry` refuse entries that are billed,
-invoiced, locked, running a timer, or belong to someone else. When Timely
-rejects a change, the error carries Timely's reason (for example labels the
-target project does not allow).
+invoiced, locked, running a timer, or belong to someone else. When a project
+does not allow a label, `create_entry` and `update_entry` save the entry without
+labels and say so in the summary. When Timely rejects a change for another
+reason, the error carries that reason.
 
 ## Requirements
 

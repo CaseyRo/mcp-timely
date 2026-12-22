@@ -30,7 +30,7 @@ from .auth import (
     guest_sees_only_tagged,
 )
 from .config import settings
-from .session import TimelyNotFound, TimelySession
+from .session import LabelsNotAllowed, TimelyNotFound, TimelySession
 from .usage import UsageMiddleware
 
 try:
@@ -605,8 +605,9 @@ async def create_entry(
 
     Pass `external_id` to make the call safe to repeat: if an entry on that day
     already carries it, nothing is created and `created` comes back false.
-    `label` is the name of a label that already exists in Timely. `billable`
-    defaults to the project's own setting.
+    `label` is the name of a label that already exists in Timely; a project
+    that does not allow it gets the entry without it. `billable` defaults to the
+    project's own setting.
     """
     # Validation is deliberate, not defensive padding: these entries price at a
     # real hourly rate on a client retainer, so a caller bug must not become an
@@ -664,9 +665,17 @@ async def create_entry(
     if billable is not None:
         event["billable"] = billable
 
-    raw = (await session.post(f"/1.1/{acc}/hours", json_body={"event": event})).json()
-    where = project_name or (raw.get("project") or {}).get("name")
     tag = f", label {label_name}" if label_name else ""
+    try:
+        resp = await session.post(f"/1.1/{acc}/hours", json_body={"event": event})
+    except LabelsNotAllowed:
+        if event.pop("label_ids", None) is None:
+            raise
+        resp = await session.post(f"/1.1/{acc}/hours", json_body={"event": event})
+        tag = f" without label {label_name}: the project does not allow it"
+        label_name = None
+    raw = resp.json()
+    where = project_name or (raw.get("project") or {}).get("name")
     return CreateEntryResult(
         summary=f"Logged {formatted} to {where or f'project {project_id}'} "
         f"on {day}{tag}.",
@@ -706,7 +715,8 @@ async def update_entry(
     change its minutes, note, day, labels or billable flag. `id` comes from
     work_log. Only the fields you pass change; `labels` replaces the entry's
     labels (names that already exist in Timely; [] clears them), and
-    `project` is a numeric id or an exact project name.
+    `project` is a numeric id or an exact project name. Labels the project does
+    not allow are removed from the entry, and the summary says so.
 
     Refuses entries that are billed or locked, belong to another user, or have
     a running timer, and never creates a project or label. Returns `before`
@@ -741,18 +751,25 @@ async def update_entry(
     if billable is not None:
         event["billable"] = billable
 
-    after_raw = (
-        await session.request(
-            "PUT", f"/1.1/{acc}/hours/{id}", json_body={"event": event}
-        )
-    ).json()
+    path, dropped = f"/1.1/{acc}/hours/{id}", ""
+    try:
+        resp = await session.request("PUT", path, json_body={"event": event})
+    except LabelsNotAllowed:
+        if set(event) == {"label_ids"}:
+            raise  # only the labels were to change, so there is nothing left to do
+        # Sent empty, not left out: Timely also refuses the labels the entry
+        # already carries, which is what a move to such a project runs into.
+        event["label_ids"] = []
+        resp = await session.request("PUT", path, json_body={"event": event})
+        dropped = " Labels removed: the project does not allow them."
+    after_raw = resp.json()
     names = await _label_names(acc, [before_raw, after_raw])
     before, after = _snapshot(before_raw, names), _snapshot(after_raw, names)
     changed = ", ".join(sorted(event)).replace("hours, minutes", "duration")
     return UpdateEntryResult(
         summary=f"Updated entry {id} ({changed}): {before.project} "
         f"{before.day} {before.hours_formatted} -> {after.project} "
-        f"{after.day} {after.hours_formatted}.",
+        f"{after.day} {after.hours_formatted}.{dropped}",
         before=before,
         after=after,
     )

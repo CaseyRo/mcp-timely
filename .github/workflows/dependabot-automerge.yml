@@ -1,15 +1,18 @@
 name: Dependabot Auto-merge
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize]
 
 permissions:
-  contents: read
+  actions: write
+  contents: write
   pull-requests: write
 
-# Never checks out PR code under pull_request_target. Patch bumps are queued for
+# Never checks out PR code. Uses pull_request because GitHub blocks
+# pull_request_target in public repositories. Patch bumps are queued for
 # auto-merge; GitHub merges them only after the required `test` check is green.
+# Only patch-level bumps auto-merge; minor and major bumps are left for review.
 jobs:
   auto-merge:
     if: github.actor == 'dependabot[bot]'
@@ -27,3 +30,16 @@ jobs:
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # A merge made with GITHUB_TOKEN starts no push workflows, so start them here.
+      - name: Start CI and Release after the merge
+        if: steps.metadata.outputs.update-type == 'version-update:semver-patch'
+        timeout-minutes: 15
+        run: |
+          until [ "$(gh pr view "$PR_URL" --json state --jq .state)" = MERGED ]; do sleep 20; done
+          gh workflow run ci.yml
+          gh workflow run release.yml
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}

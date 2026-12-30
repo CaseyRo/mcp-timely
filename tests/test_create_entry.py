@@ -57,7 +57,7 @@ def _route_get(projects=None, labels=None, events=None):
     async def _get(path, params=None):
         if "/labels" in path:
             return _Resp(labels if labels is not None else [])
-        if "/events" in path:
+        if path.endswith("/hours"):
             return _Resp(events if events is not None else [])
         if "/projects" in path:
             return _Resp(projects if projects is not None else [])
@@ -164,7 +164,7 @@ async def test_numeric_project_skips_the_lookup(client, scoped, monkeypatch):
 
 async def test_external_id_already_present_creates_nothing(client, scoped, monkeypatch):
     """The hook can fire twice; double-logged hours reach a client invoice."""
-    existing = [{"id": 411, "external_id": "sess-abc", "day": "2026-10-06"}]
+    existing = [{"id": 411, "external_id": "sess-abc", "user": {"id": 42}}]
     monkeypatch.setattr(
         srv.session, "get", _route_get(projects=RETAINER, events=existing)
     )

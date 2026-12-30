@@ -17,8 +17,13 @@ from fastmcp import Client
 import mcp_timely.server as srv
 
 EXPECTED_TOOLS = {
-    "projects_overview", "time_spent", "work_log",
-    "create_entry", "update_entry", "delete_entry", "mark_billed",
+    "projects_overview",
+    "time_spent",
+    "work_log",
+    "create_entry",
+    "update_entry",
+    "delete_entry",
+    "mark_billed",
 }
 ACCOUNT = 1141447
 

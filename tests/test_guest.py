@@ -87,7 +87,7 @@ class FakeTimely:
         if path == "/5/labels":
             labels = [{"id": 7, "name": "Tools"}, {"id": 8, "name": "Soil"}]
             return httpx.Response(200, json=labels)
-        if path in ("/5/hours", f"/5/users/{ME}/events"):
+        if path == "/5/hours":
             return httpx.Response(200, json=list(ENTRIES.values()))
         if path == "/5/reports":
             report = [{"name": "Harbour", "projects": [{**OTHER, "duration": 4}]}]

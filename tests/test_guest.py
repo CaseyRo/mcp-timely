@@ -266,7 +266,9 @@ async def test_owner_still_sees_everything(owner):
     log = await owner.call_tool(
         "work_log", {"since": "2026-01-01", "upto": "2026-01-31"}
     )
-    assert len(log.structured_content["entries"]) == len(ENTRIES)
+    mine = {i for i, e in ENTRIES.items() if e["user"]["id"] == ME}
+    assert {e["id"] for e in log.structured_content["entries"]} == mine
+    assert len(mine) < len(ENTRIES)  # someone else's entry is not my work
     spent = await owner.call_tool("time_spent", JANUARY)
     assert [g["name"] for g in spent.structured_content["groups"]] == ["Lighthouse"]
 

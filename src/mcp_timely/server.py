@@ -302,37 +302,41 @@ async def _label_names(acc: int, events: list[dict[str, Any]]) -> dict[int, str]
     return {int(lb["id"]): str(lb.get("name") or "") for lb in _flatten_labels(labels)}
 
 
-async def _project_entries(
-    acc: int, me: int, project_id: int, since: str, upto: str
+async def _entries(
+    acc: int, me: int, since: str, upto: str, project_id: int | None = None
 ) -> list[dict[str, Any]]:
-    # ponytail: no pagination; 5000 is Timely's max, one project is far below it
-    params = {
+    """All my entries in a date range; for a guest only those of its own project."""
+    project_id = guest_project() or project_id
+    params: dict[str, Any] = {
         "since": since,
         "upto": upto,
-        "project_id": project_id,
         "user_id": me,
         "per_page": 5000,
+        "page": 1,
     }
-    raw = (await session.get(f"/1.1/{acc}/hours", params=params)).json()
+    if project_id is not None:
+        params["project_id"] = project_id
+    found: dict[int, dict[str, Any]] = {}
+    while True:
+        raw = (await session.get(f"/1.1/{acc}/hours", params=dict(params))).json()
+        new = {int(e["id"]): e for e in raw if int(e["id"]) not in found}
+        found.update(new)
+        # Timely documents both 100 and 5000 as the most it sends per page, so only
+        # a page under 100, or one that adds nothing, proves that this was the last.
+        if len(raw) < 100 or not new:
+            break
+        params["page"] += 1
     # Filtered again here: Timely ignores parameters it does not know.
     return [
         e
-        for e in raw
-        if int(_project_id(e) or -1) == project_id
+        for e in found.values()
+        if (project_id is None or int(_project_id(e) or -1) == project_id)
         and int((e.get("user") or {}).get("id") or e.get("user_id") or -1) == me
     ]
 
 
-async def _my_entries(acc: int, me: int, since: str, upto: str) -> list[dict[str, Any]]:
-    """My entries in a date range; for a guest only those of its own project."""
-    guest = guest_project()
-    if guest is None:
-        # ponytail: no pagination — 250 entries covers weeks; page when a range overflows
-        params = {"since": since, "upto": upto, "per_page": 250}
-        return (
-            await session.get(f"/1.1/{acc}/users/{me}/events", params=params)
-        ).json()
-    return await _project_entries(acc, me, guest, since, upto)
+def _client_name(e: dict[str, Any]) -> str:
+    return str(((e.get("project") or {}).get("client") or {}).get("name") or "")
 
 
 async def _editable_entry(acc: int, me: int, entry_id: int) -> dict[str, Any]:
@@ -430,7 +434,7 @@ async def _resolve_project(
 async def _entry_with_external_id(
     acc: int, me: int, day: str, external_id: str
 ) -> int | None:
-    for entry in await _my_entries(acc, me, day, day):
+    for entry in await _entries(acc, me, day, day):
         if str(entry.get("external_id") or "") == external_id:
             return int(entry["id"])
     return None
@@ -501,7 +505,7 @@ async def time_spent(
     acc = await session.account_id()
     guest_total: list[GroupSlice] | None = None
     if guest_project() is not None:
-        entries = await _my_entries(acc, await session.user_id(), since, until)
+        entries = await _entries(acc, await session.user_id(), since, until)
         names = await _label_names(acc, entries) if group_by == "label" else {}
         slices = _group_entries(entries, group_by, names)
         # An entry with two labels sits in two groups, so labels cannot be summed.
@@ -559,13 +563,32 @@ async def time_spent(
     tags={"time-tracking", GUEST_TAG},
     annotations=ToolAnnotations(title="Work log", **_READ_ONLY),
 )
-async def work_log(since: str, upto: str) -> WorkLogResult:
+async def work_log(
+    since: str,
+    upto: str,
+    project: int | str | None = None,
+    client: str | None = None,
+) -> WorkLogResult:
     """[timely] What did I actually do? Individual entries with notes and
     labels for a date range (YYYY-MM-DD) — standup, diary, and invoicing raw
-    material. Each entry's `id` is what update_entry and delete_entry take."""
+    material. Each entry's `id` is what update_entry and delete_entry take.
+    Narrow it with `project` (a numeric id, or an exact project name) or
+    `client` (an exact client name): a whole month of everything is long."""
     acc = await session.account_id()
     me = await session.user_id()
-    raw = await _my_entries(acc, me, since, upto)
+    project_id = None
+    if project is not None:
+        project_id, _ = await _resolve_project(acc, project)
+    raw = await _entries(acc, me, since, upto, project_id)
+    if client is not None:
+        wanted = client.strip().casefold()
+        clients = sorted({_client_name(e) for e in raw} - {""})
+        if wanted not in {c.strip().casefold() for c in clients}:
+            raise ToolError(
+                f"No entries for a client named {client!r} between {since} and {upto}. "
+                f"Clients with entries: {', '.join(clients) or 'none'}."
+            )
+        raw = [e for e in raw if _client_name(e).strip().casefold() == wanted]
     names = await _label_names(acc, raw)
     entries = [
         WorkLogEntry(**_snapshot(e, names).model_dump(exclude={"project_id"}))
@@ -839,7 +862,7 @@ async def mark_billed(
     project_id, project_name = await _resolve_project(acc, project)
     todo = [
         e
-        for e in await _project_entries(acc, me, project_id, since, upto)
+        for e in await _entries(acc, me, since, upto, project_id)
         if e.get("billable")
         and not e.get("billed")
         and not e.get("invoice_id")

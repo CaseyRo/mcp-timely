@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastmcp.client.client import Client
+from fastmcp.exceptions import ToolError
 
 import mcp_timely.server as srv
 
@@ -89,7 +90,8 @@ EVENTS = [
         "day": "2026-07-16",
         "duration": DUR(0.25, "00:15"),
         "note": "Refined terminal setup",
-        "project": {"name": "Personal toolkit"},
+        "project": {"id": 1, "name": "Personal toolkit", "client": {"name": "CDiT"}},
+        "user": {"id": 42},
         "billable": False,
         "billed": False,
         "timer_state": "default",
@@ -99,7 +101,8 @@ EVENTS = [
         "day": "2026-07-15",
         "duration": DUR(2.0, "02:00"),
         "note": "",
-        "project": {"name": "Site relaunch"},
+        "project": {"id": 2, "name": "Site relaunch", "client": {"name": "ACME"}},
+        "user": {"id": 42},
         "billable": True,
         "billed": False,
         "timer_state": "start",
@@ -243,7 +246,8 @@ async def test_work_log_sorts_by_day_and_maps_entries(client, scoped, monkeypatc
             "work_log", {"since": "2026-07-13", "upto": "2026-07-19"}
         )
     )
-    assert get.call_args.args[0] == "/1.1/1141447/users/42/events"
+    assert get.call_args.args[0] == "/1.1/1141447/hours"
+    assert get.call_args.kwargs["params"]["user_id"] == 42
     assert [e["day"] for e in data["entries"]] == ["2026-07-15", "2026-07-16"]
     first = data["entries"][0]
     assert [e["id"] for e in data["entries"]] == [10, 11]  # addressable (CDI-1974)
@@ -267,6 +271,65 @@ async def test_work_log_names_labels_with_one_lookup(client, scoped, monkeypatch
     by_day = {e["day"]: e for e in data["entries"]}
     assert by_day["2026-07-16"]["labels"] == ["Claude", "99"]  # unknown id kept
     assert by_day["2026-07-15"]["labels"] == []
+
+
+def _paged(rows, cap):
+    """Timely's /hours, sending at most `cap` rows a page whatever per_page asks."""
+
+    async def get(path, params=None):
+        assert path == "/1.1/1141447/hours", path
+        hits = [
+            r for r in rows if params.get("project_id") in (None, r["project"]["id"])
+        ]
+        start = (params["page"] - 1) * cap
+        return _Resp(hits[start : start + cap])
+
+    return get
+
+
+@pytest.mark.parametrize("cap", [100, 250, 5000])
+async def test_work_log_never_drops_entries(client, scoped, monkeypatch, cap):
+    """646 entries came back as 250, and the total looked complete (COS-912)."""
+    rows = [{**EVENTS[0], "id": i} for i in range(1, 647)]
+    monkeypatch.setattr(srv.session, "get", _paged(rows, cap))
+    data = _payload(
+        await client.call_tool(
+            "work_log", {"since": "2026-12-01", "upto": "2026-12-18"}
+        )
+    )
+    assert len({e["id"] for e in data["entries"]}) == len(data["entries"]) == 646
+    assert data["total_hours"] == 646 * 0.25
+
+
+async def test_work_log_stops_when_timely_ignores_the_page(client, scoped, monkeypatch):
+    rows = [{**EVENTS[0], "id": i} for i in range(1, 151)]
+    get = AsyncMock(return_value=_Resp(rows))
+    monkeypatch.setattr(srv.session, "get", get)
+    data = _payload(
+        await client.call_tool(
+            "work_log", {"since": "2026-12-01", "upto": "2026-12-18"}
+        )
+    )
+    assert len(data["entries"]) == 150 and get.await_count == 2
+
+
+@pytest.mark.parametrize("only", [{"client": " acme "}, {"project": 2}])
+async def test_work_log_for_one_client_or_project(client, scoped, monkeypatch, only):
+    monkeypatch.setattr(srv.session, "get", _paged(EVENTS, 5000))
+    data = _payload(
+        await client.call_tool(
+            "work_log", {"since": "2026-07-13", "upto": "2026-07-19", **only}
+        )
+    )
+    assert [e["id"] for e in data["entries"]] == [10] and data["total_hours"] == 2.0
+
+
+async def test_work_log_names_the_clients_it_has(client, scoped, monkeypatch):
+    monkeypatch.setattr(srv.session, "get", _paged(EVENTS, 5000))
+    with pytest.raises(ToolError, match="ACME, CDiT"):
+        await client.call_tool(
+            "work_log", {"since": "2026-07-13", "upto": "2026-07-19", "client": "Acne"}
+        )
 
 
 async def test_tool_call_writes_one_usage_line(capsys, client, scoped, monkeypatch):

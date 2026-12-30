@@ -18,7 +18,7 @@ import mcp_timely.server as srv
 
 EXPECTED_TOOLS = {
     "projects_overview", "time_spent", "work_log",
-    "create_entry", "update_entry", "delete_entry", "mark_billed",
+    "create_entry", "update_entry", "update_entries", "delete_entry", "mark_billed",
 }
 ACCOUNT = 1141447
 

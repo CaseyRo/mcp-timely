@@ -212,7 +212,7 @@ async def test_guest_sees_only_tagged_components(guest, owner):
             await use(owner)
             with pytest.raises(Exception, match="(?i)authoriz|permission|not found"):
                 await use(guest)
-        assert len(await owner.list_tools()) == 8
+        assert len(await owner.list_tools()) == 9
     finally:
         srv.mcp.local_provider.remove_tool("later_tool")
         srv.mcp.local_provider.remove_resource("later://one")
@@ -225,6 +225,7 @@ async def test_guest_sees_only_tagged_components(guest, owner):
     [
         ("projects_overview", {}),
         ("delete_entry", {"id": 100, "confirm": True}),
+        ("update_entries", {"ids": [100], "note": "x"}),
         ("mark_billed", {"project": 1, "since": "2026-01-01", "upto": "2026-01-31"}),
     ],
 )

@@ -1,25 +1,27 @@
 """MCP server exposing question-shaped tools for Timely.
 
 Three reads, each ≤2 upstream calls: ``projects_overview``, ``time_spent``,
-``work_log``. Four guarded writes: ``create_entry``, ``update_entry``,
-``delete_entry``, ``mark_billed``. Everything is scoped to the authorized user by design.
+``work_log``. Five guarded writes: ``create_entry``, ``update_entry``,
+``update_entries``, ``delete_entry``, ``mark_billed``. Everything is scoped to the authorized user by design.
 With the guest key (auth.py) only the tools tagged ``guest`` exist, and they see one project.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import AuthMiddleware
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -30,7 +32,12 @@ from .auth import (
     guest_sees_only_tagged,
 )
 from .config import settings
-from .session import LabelsNotAllowed, TimelyNotFound, TimelySession
+from .session import (
+    LabelsNotAllowed,
+    TimelyNotFound,
+    TimelySession,
+    TimelyUnavailable,
+)
 from .usage import UsageMiddleware
 
 try:
@@ -130,6 +137,17 @@ class UpdateEntryResult(BaseModel):
     summary: str
     before: EntrySnapshot
     after: EntrySnapshot
+
+
+class RefusedEntry(BaseModel):
+    id: int
+    why: str
+
+
+class UpdateEntriesResult(BaseModel):
+    summary: str
+    changed: list[UpdateEntryResult]
+    refused: list[RefusedEntry]
 
 
 class DeleteEntryResult(BaseModel):
@@ -298,6 +316,10 @@ async def _label_names(acc: int, events: list[dict[str, Any]]) -> dict[int, str]
     """Events carry label ids only; one lookup names them, skipped when unlabelled."""
     if not any(e.get("label_ids") for e in events):
         return {}
+    return await _all_label_names(acc)
+
+
+async def _all_label_names(acc: int) -> dict[int, str]:
     labels = (await session.get(f"/1.1/{acc}/labels")).json()
     return {int(lb["id"]): str(lb.get("name") or "") for lb in _flatten_labels(labels)}
 
@@ -369,6 +391,83 @@ async def _editable_entry(acc: int, me: int, entry_id: int) -> dict[str, Any]:
             f"Entry {entry_id} has a running timer; stop it in Timely first."
         )
     return e
+
+
+async def _changes(
+    project: int | str | None,
+    minutes: int | None,
+    note: str | None,
+    day: str | None,
+    labels: list[str] | None,
+    billable: bool | None,
+) -> dict[str, Any]:
+    """The event fields for a correction: only those passed, names resolved to ids."""
+    # Validate before any call: a caller bug must not become an invoice line.
+    if day is not None:
+        day = _check_day(day)
+    if minutes is not None:
+        _check_minutes(minutes)
+    if note is not None:
+        note = _check_note(note)
+    if all(v is None for v in (project, minutes, note, day, labels, billable)):
+        raise ToolError("Nothing to change: pass at least one field to update.")
+    _check_billable(billable)
+
+    acc = await session.account_id()
+    event: dict[str, Any] = {}
+    if project is not None:
+        event["project_id"], _ = await _resolve_project(acc, project)
+    if labels is not None:
+        event["label_ids"] = [(await _resolve_label(acc, n))[0] for n in labels]
+    if minutes is not None:
+        event["hours"], event["minutes"] = divmod(int(minutes), 60)
+    if note is not None:
+        event["note"] = note
+    if day is not None:
+        event["day"] = day
+    if billable is not None:
+        event["billable"] = billable
+    return event
+
+
+class _Change(NamedTuple):
+    before: dict[str, Any]
+    after: dict[str, Any]
+    event: dict[str, Any]  # as sent, so with label_ids when the labels were dropped
+    dropped: str
+
+
+async def _change_entry(
+    acc: int, me: int, entry_id: int, event: dict[str, Any]
+) -> _Change:
+    before = await _editable_entry(acc, me, entry_id)
+    path, dropped = f"/1.1/{acc}/hours/{entry_id}", ""
+    try:
+        resp = await session.request("PUT", path, json_body={"event": event})
+    except LabelsNotAllowed:
+        if set(event) == {"label_ids"}:
+            raise  # only the labels were to change, so there is nothing left to do
+        # Sent empty, not left out: Timely also refuses the labels the entry
+        # already carries, which is what a move to such a project runs into.
+        event = {**event, "label_ids": []}
+        resp = await session.request("PUT", path, json_body={"event": event})
+        dropped = " Labels removed: the project does not allow them."
+    return _Change(before, resp.json(), event, dropped)
+
+
+def _field_names(event: dict[str, Any]) -> str:
+    return ", ".join(sorted(event)).replace("hours, minutes", "duration")
+
+
+def _update_result(change: _Change, names: dict[int, str]) -> UpdateEntryResult:
+    before, after = _snapshot(change.before, names), _snapshot(change.after, names)
+    return UpdateEntryResult(
+        summary=f"Updated entry {before.id} ({_field_names(change.event)}): "
+        f"{before.project} {before.day} {before.hours_formatted} -> {after.project} "
+        f"{after.day} {after.hours_formatted}.{change.dropped}",
+        before=before,
+        after=after,
+    )
 
 
 def _flatten_labels(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -744,56 +843,95 @@ async def update_entry(
     a running timer, and never creates a project or label. Returns `before`
     and `after` so a move can be reversed by hand.
     """
-    # Validate before any call: a caller bug must not become an invoice line.
-    if day is not None:
-        day = _check_day(day)
-    if minutes is not None:
-        _check_minutes(minutes)
-    if note is not None:
-        note = _check_note(note)
-    if all(v is None for v in (project, minutes, note, day, labels, billable)):
-        raise ToolError("Nothing to change: pass at least one field to update.")
-    _check_billable(billable)
-
+    event = await _changes(project, minutes, note, day, labels, billable)
     acc = await session.account_id()
     me = await session.user_id()
-    before_raw = await _editable_entry(acc, me, id)
+    change = await _change_entry(acc, me, id, event)
+    return _update_result(
+        change, await _label_names(acc, [change.before, change.after])
+    )
 
-    event: dict[str, Any] = {}
-    if project is not None:
-        event["project_id"], _ = await _resolve_project(acc, project)
-    if labels is not None:
-        event["label_ids"] = [(await _resolve_label(acc, n))[0] for n in labels]
-    if minutes is not None:
-        event["hours"], event["minutes"] = divmod(int(minutes), 60)
-    if note is not None:
-        event["note"] = note
-    if day is not None:
-        event["day"] = day
-    if billable is not None:
-        event["billable"] = billable
 
-    path, dropped = f"/1.1/{acc}/hours/{id}", ""
-    try:
-        resp = await session.request("PUT", path, json_body={"event": event})
-    except LabelsNotAllowed:
-        if set(event) == {"label_ids"}:
-            raise  # only the labels were to change, so there is nothing left to do
-        # Sent empty, not left out: Timely also refuses the labels the entry
-        # already carries, which is what a move to such a project runs into.
-        event["label_ids"] = []
-        resp = await session.request("PUT", path, json_body={"event": event})
-        dropped = " Labels removed: the project does not allow them."
-    after_raw = resp.json()
-    names = await _label_names(acc, [before_raw, after_raw])
-    before, after = _snapshot(before_raw, names), _snapshot(after_raw, names)
-    changed = ", ".join(sorted(event)).replace("hours, minutes", "duration")
-    return UpdateEntryResult(
-        summary=f"Updated entry {id} ({changed}): {before.project} "
-        f"{before.day} {before.hours_formatted} -> {after.project} "
-        f"{after.day} {after.hours_formatted}.{dropped}",
-        before=before,
-        after=after,
+# Two calls per entry. Timely publishes no rate limit for this API (docs read on
+# 2026-12-30), so: a few at a time, and a 429 stops the rest.
+# shortcut: up to 100 calls for 50 entries, fine until Timely starts to answer 429; then
+# read them with one GET /hours?hour_ids= and write with POST /bulk/hours.
+_BATCH_PARALLEL = 4
+_BATCH_SECONDS = 40  # a proxy that cuts the call at 60 s would lose the answer
+
+
+@mcp.tool(
+    tags={"time-tracking"},
+    annotations=ToolAnnotations(
+        title="Correct many time entries",
+        read_only_hint=False,
+        destructive_hint=True,  # overwrites fields of existing entries
+        idempotent_hint=True,
+        open_world_hint=True,
+    ),
+)
+async def update_entries(
+    ids: Annotated[list[int], Field(min_length=1, max_length=50)],
+    project: int | str | None = None,
+    minutes: int | None = None,
+    note: str | None = None,
+    day: str | None = None,
+    labels: list[str] | None = None,
+    billable: bool | None = None,
+) -> UpdateEntriesResult:
+    """[timely] Make the same correction to up to 50 of my time entries, e.g.
+    move them all to one project. Takes the `ids` from work_log and the fields
+    of update_entry; every entry gets the same values.
+
+    Each entry is checked like in update_entry: one that is billed or locked,
+    belongs to another user or has a running timer is refused, and the others
+    still change. `changed` holds each entry before and after, `refused` says
+    why per id. When Timely's rate limit or the time for one call runs out, the
+    rest comes back as not tried: call again with those ids.
+    """
+    event = await _changes(project, minutes, note, day, labels, billable)
+    acc = await session.account_id()
+    me = await session.user_id()
+    # Before any write: after one, a failed lookup would cost the answer.
+    names = await _all_label_names(acc)
+    ids = list(dict.fromkeys(ids))
+    changed: dict[int, UpdateEntryResult] = {}
+    refused: dict[int, str] = {}
+    gate = asyncio.Semaphore(_BATCH_PARALLEL)
+    deadline = time.monotonic() + _BATCH_SECONDS
+    stop = ""
+
+    async def change(entry_id: int) -> None:
+        nonlocal stop
+        async with gate:
+            if not stop and time.monotonic() > deadline:
+                stop = "Out of time for one call."
+            if stop:
+                refused[entry_id] = f"Not tried. {stop}"
+                return
+            try:
+                done = await _change_entry(acc, me, entry_id, event)
+                changed[entry_id] = _update_result(done, names)
+            except TimelyUnavailable as e:
+                stop = refused[entry_id] = str(e)
+            except ToolError as e:
+                refused[entry_id] = str(e)
+            except Exception as e:  # e.g. a timeout; the others still need their answer
+                refused[entry_id] = (
+                    f"No usable answer from Timely ({type(e).__name__}); "
+                    "check this entry in work_log."
+                )
+
+    await asyncio.gather(*(change(i) for i in ids))
+    summary = f"Updated {len(changed)} of {len(ids)} entries ({_field_names(event)})."
+    if refused:
+        summary += f" {len(refused)} not changed, see refused."
+    if stop:
+        summary += f" Stopped early: {stop}"
+    return UpdateEntriesResult(
+        summary=summary,
+        changed=[changed[i] for i in ids if i in changed],
+        refused=[RefusedEntry(id=i, why=refused[i]) for i in ids if i in refused],
     )
 
 

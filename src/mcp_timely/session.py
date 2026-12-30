@@ -33,6 +33,10 @@ class LabelsNotAllowed(ToolError):
     """The project takes no such label (HTTP 422); Timely saved nothing."""
 
 
+class TimelyUnavailable(ToolError):
+    """Rate limit or authorization: the next call would fail the same way."""
+
+
 class TimelySession:
     """Authenticated Timely API access with rotating-refresh-token persistence."""
 
@@ -102,7 +106,7 @@ class TimelySession:
         )
         if resp.status_code != 200:
             # Deliberately omits the response body — it can quote token material.
-            raise ToolError(
+            raise TimelyUnavailable(
                 f"Timely token request failed (HTTP {resp.status_code}). {REAUTH_HINT}"
             )
         self._save_tokens(resp.json())
@@ -133,10 +137,10 @@ class TimelySession:
             fresh = str(self._load_tokens().get("access_token", ""))
             resp = await self._authed(method, path, fresh, params, json_body)
         if resp.status_code == 401:
-            raise ToolError(f"Timely authorization expired. {REAUTH_HINT}")
+            raise TimelyUnavailable(f"Timely authorization expired. {REAUTH_HINT}")
         if resp.status_code == 429:
             retry_after = resp.headers.get("retry-after", "unknown")
-            raise ToolError(
+            raise TimelyUnavailable(
                 f"Timely rate limit hit (HTTP 429, retry-after: {retry_after}); "
                 "try again later."
             )

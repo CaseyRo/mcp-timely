@@ -5,7 +5,7 @@ asking questions rather than wrapping endpoints. It is for Timely users who want
 Claude, or any other MCP client, to answer "where did my time go?" reliably.
 Its three questions are each answered in a single upstream call with Timely
 doing the aggregation server-side, so the model never pages through raw
-entries to sum hours (and never gets the sum wrong). Four write tools log time,
+entries to sum hours (and never gets the sum wrong). Five write tools log time,
 correct entries that were logged wrong, and mark invoiced hours billed.
 
 | Tool | The question it answers |
@@ -15,15 +15,16 @@ correct entries that were logged wrong, and mark invoiced hours billed.
 | `work_log` | *What did I actually do?* Individual entries (with their `id`) and notes for a range; standup, diary or invoicing material |
 | `create_entry` | *Log time I already spent.* One entry on a project and day; `external_id` makes a repeat call a no-op |
 | `update_entry` | *Fix an entry.* Move it to another project, or change its minutes, note, day, labels or billable flag; returns it before and after |
+| `update_entries` | *Fix many entries the same way.* Up to 50 `ids` with the fields of `update_entry`; returns the changed ones before and after, and why any other was refused |
 | `delete_entry` | *Remove an entry*, e.g. a duplicate. Does nothing unless `confirm` is true |
 | `mark_billed` | *I've invoiced this.* Marks my billable, unbilled entries on a project in a date range as billed; a dry run unless `confirm` is true |
 
 Everything is scoped to the authorized user; there are no user or team
-parameters. `update_entry` and `delete_entry` refuse entries that are billed,
-invoiced, locked, running a timer, or belong to someone else. When a project
-does not allow a label, `create_entry` and `update_entry` save the entry without
-labels and say so in the summary. When Timely rejects a change for another
-reason, the error carries that reason.
+parameters. `update_entry`, `update_entries` and `delete_entry` refuse entries
+that are billed, invoiced, locked, running a timer, or belong to someone else.
+When a project does not allow a label, `create_entry`, `update_entry` and
+`update_entries` save the entry without labels and say so in the summary. When
+Timely rejects a change for another reason, the error carries that reason.
 
 ## Requirements
 
